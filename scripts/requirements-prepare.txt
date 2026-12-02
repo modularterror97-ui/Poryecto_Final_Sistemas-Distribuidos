@@ -1,0 +1,5 @@
+nuscenes-devkit==1.1.11
+numpy==1.26.4
+pandas==2.2.3
+Pillow==10.4.0
+pyquaternion==0.9.9

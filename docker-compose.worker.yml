@@ -1,0 +1,59 @@
+# Nodos worker. Se elige cuántos con un perfil:
+#   docker compose -f docker-compose.worker.yml --profile n1 up -d --build   # 1 nodo
+#   docker compose -f docker-compose.worker.yml --profile n2 up -d --build   # 2 nodos
+#   docker compose -f docker-compose.worker.yml --profile n4 up -d --build   # 4 nodos
+# Define COORDINATOR_ADDR en .env (ej. COORDINATOR_ADDR=192.168.1.10:50051).
+x-worker: &worker
+  build:
+    context: .
+    dockerfile: worker/Dockerfile
+  image: distml-worker:1.0
+  volumes:
+    - ./data:/app/data:ro
+    - ./artifacts:/app/artifacts
+  environment: &worker-env
+    COORDINATOR_ADDR: ${COORDINATOR_ADDR:?Define COORDINATOR_ADDR en .env, ej. 192.168.1.10:50051}
+    DATA_DIR: /app/data
+    ARTIFACTS_DIR: /app/artifacts
+    MAX_CONCURRENT_LINEAR: ${MAX_CONCURRENT_LINEAR:-3}
+    MAX_CONCURRENT_MLP: ${MAX_CONCURRENT_MLP:-1}
+    MAX_CONCURRENT_CNN: ${MAX_CONCURRENT_CNN:-1}
+  deploy:
+    resources:
+      limits:
+        cpus: ${WORKER_CPUS:-2.0}
+        memory: ${WORKER_MEM:-3G}
+  restart: unless-stopped
+
+services:
+  worker-1:
+    <<: *worker
+    container_name: distml-worker-1
+    profiles: ["n1", "n2", "n4"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: ${NODE_PREFIX:-pc1}-worker-1
+
+  worker-2:
+    <<: *worker
+    container_name: distml-worker-2
+    profiles: ["n2", "n4"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: ${NODE_PREFIX:-pc1}-worker-2
+
+  worker-3:
+    <<: *worker
+    container_name: distml-worker-3
+    profiles: ["n4"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: ${NODE_PREFIX:-pc1}-worker-3
+
+  worker-4:
+    <<: *worker
+    container_name: distml-worker-4
+    profiles: ["n4"]
+    environment:
+      <<: *worker-env
+      WORKER_ID: ${NODE_PREFIX:-pc1}-worker-4

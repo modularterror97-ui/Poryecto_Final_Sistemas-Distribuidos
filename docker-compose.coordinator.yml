@@ -1,0 +1,27 @@
+# PC del coordinador:  docker compose -f docker-compose.coordinator.yml up -d --build
+services:
+  coordinator:
+    build:
+      context: .
+      dockerfile: coordinator/Dockerfile
+    image: distml-coordinator:1.0
+    container_name: distml-coordinator
+    ports:
+      - "50051:50051"
+    volumes:
+      - ./artifacts:/app/artifacts
+    environment:
+      - COORDINATOR_HOST=0.0.0.0
+      - COORDINATOR_PORT=50051
+      - STATE_DIR=/app/artifacts/state
+      - HEARTBEAT_TIMEOUT_SEC=15
+      - MAX_ATTEMPTS=3
+      - JOB_TIMEOUT_LINEAR_SEC=60
+      - JOB_TIMEOUT_MLP_SEC=300
+      - JOB_TIMEOUT_CNN_SEC=900
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    restart: unless-stopped

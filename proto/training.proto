@@ -1,0 +1,97 @@
+syntax = "proto3";
+
+package distml.v1;
+
+enum ModelType {
+  MODEL_TYPE_UNSPECIFIED = 0;
+  LINEAR_REGRESSION = 1;
+  MLP = 2;
+  CNN = 3;
+}
+
+enum JobStatus {
+  JOB_STATUS_UNSPECIFIED = 0;
+  PENDING = 1;
+  RUNNING = 2;
+  COMPLETED = 3;
+  FAILED = 4;
+  REASSIGNED = 5;
+}
+
+message TrainRequest {
+  ModelType model_type = 1;
+  string dataset_version = 2;
+  int64 seed = 3;
+  string config_json = 4;
+  bool grid_search = 5;
+}
+
+message SubmitResponse {
+  repeated string job_ids = 1;
+  string message = 2;
+}
+
+message JobStatusRequest {
+  string job_id = 1;
+}
+
+message JobStatusResponse {
+  string job_id = 1;
+  ModelType model_type = 2;
+  JobStatus status = 3;
+  int32 attempt = 4;
+  string worker_id = 5;
+  string metrics_json = 6;
+  string model_artifact_path = 7;
+  string error_message = 8;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  bool ready = 2;
+  repeated string active_job_ids = 3;
+  double cpu_load = 4;
+  double memory_used_mb = 5;
+}
+
+message HeartbeatResponse {
+  bool acknowledged = 1;
+}
+
+message PullJobRequest {
+  string worker_id = 1;
+  ModelType supported_model = 2;
+}
+
+message PullJobResponse {
+  bool has_job = 1;
+  string job_id = 2;
+  ModelType model_type = 3;
+  string dataset_version = 4;
+  int64 seed = 5;
+  string config_json = 6;
+  int32 attempt = 7;
+}
+
+message ReportResultRequest {
+  string job_id = 1;
+  string worker_id = 2;
+  int32 attempt = 3;
+  bool success = 4;
+  string metrics_json = 5;
+  string model_artifact_path = 6;
+  string error_message = 7;
+}
+
+message ReportResultResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
+service TrainingCoordinator {
+  rpc SubmitTraining (TrainRequest) returns (SubmitResponse);
+  rpc GetJobStatus (JobStatusRequest) returns (JobStatusResponse);
+  rpc SendHeartbeat (HeartbeatRequest) returns (HeartbeatResponse);
+  rpc PullJob (PullJobRequest) returns (PullJobResponse);
+  rpc ReportResult (ReportResultRequest) returns (ReportResultResponse);
+}
