@@ -1,12 +1,16 @@
 import json
 import os
 import random
-import resource
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 import grpc
 
@@ -26,7 +30,6 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 ARTIFACTS_DIR = Path(os.getenv("ARTIFACTS_DIR", "/app/artifacts"))
 HEARTBEAT_INTERVAL_SEC = float(os.getenv("HEARTBEAT_INTERVAL_SEC", "5.0"))
 
-# Bulkhead: máximo de trabajos simultáneos por tipo de modelo en este nodo
 MAX_CONCURRENT = {
     training_pb2.LINEAR_REGRESSION: int(os.getenv("MAX_CONCURRENT_LINEAR", "3")),
     training_pb2.MLP: int(os.getenv("MAX_CONCURRENT_MLP", "1")),
@@ -37,11 +40,9 @@ MODEL_NAMES = {
     training_pb2.MLP: "mlp",
     training_pb2.CNN: "cnn",
 }
-# Archivos que deben existir antes de declararse "ready"
 REQUIRED_DATA_FILES = ["objetos.csv", "recortes.npy", "recortes_meta.csv"]
 READY_POLL_SEC = 2.0
-
-TRANSIENT_PREFIX = "[TRANSIENT]"  # debe coincidir con el coordinador
+TRANSIENT_PREFIX = "[TRANSIENT]"
 
 
 def call_with_backoff(fn, max_retries: int = 5, base_delay: float = 0.5):
@@ -60,7 +61,6 @@ def call_with_backoff(fn, max_retries: int = 5, base_delay: float = 0.5):
 
 
 def is_transient_error(exc: BaseException) -> bool:
-    """Causas pasajeras que vale la pena reintentar (en este u otro nodo)."""
     if isinstance(exc, (MemoryError, TimeoutError, ConnectionError, BlockingIOError, InterruptedError)):
         return True
     if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
@@ -69,13 +69,13 @@ def is_transient_error(exc: BaseException) -> bool:
     return any(t in msg for t in ("out of memory", "temporarily unavailable", "resource", "unavailable"))
 
 
-def execute_pipeline(job_id: str, model_type: int, seed: int, config_obj: dict) -> dict:
+def execute_pipeline(job_id: str, model_type: int, seed: int, config_obj: dict, progress_callback=None) -> dict:
     if model_type == training_pb2.LINEAR_REGRESSION:
         return run_linear_pipeline(job_id, DATA_DIR, ARTIFACTS_DIR, seed, config_obj)
     if model_type == training_pb2.MLP:
-        return run_mlp_pipeline(job_id, DATA_DIR, ARTIFACTS_DIR, seed, config_obj)
+        return run_mlp_pipeline(job_id, DATA_DIR, ARTIFACTS_DIR, seed, config_obj, progress_callback=progress_callback)
     if model_type == training_pb2.CNN:
-        return run_cnn_pipeline(job_id, DATA_DIR, ARTIFACTS_DIR, seed, config_obj)
+        return run_cnn_pipeline(job_id, DATA_DIR, ARTIFACTS_DIR, seed, config_obj, progress_callback=progress_callback)
     raise ValueError(f"Tipo de modelo no soportado en worker: {model_type}")
 
 
@@ -84,7 +84,6 @@ def data_is_ready() -> bool:
 
 
 def readiness_loop(ready_event: threading.Event, stop_event: threading.Event):
-    """ready=False mientras arranca o no estén los datos; True cuando todo está listo."""
     while not stop_event.is_set():
         ok = data_is_ready()
         if ok and not ready_event.is_set():
@@ -105,9 +104,9 @@ def heartbeat_loop(stub, active_jobs: set, lock: threading.Lock, ready_event: th
             active_list = list(active_jobs)
         try:
             load1 = os.getloadavg()[0]
-        except OSError:
+        except (OSError, AttributeError):
             load1 = 0.0
-        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0  # KB -> MB en Linux
+        mem_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0 if resource else 0.0
         try:
             stub.SendHeartbeat(
                 training_pb2.HeartbeatRequest(
@@ -125,8 +124,23 @@ def heartbeat_loop(stub, active_jobs: set, lock: threading.Lock, ready_event: th
 
 
 def run_job(stub, sem: threading.Semaphore, resp, active_jobs: set, lock: threading.Lock):
-    """Ejecuta un trabajo en un hilo del pool y reporta el resultado. Libera el slot del Bulkhead al final."""
     job_id = resp.job_id
+
+    def on_progress(jid: str, current_epoch: int, total_epochs: int, loss: float):
+        try:
+            stub.ReportProgress(
+                training_pb2.ProgressRequest(
+                    job_id=jid,
+                    worker_id=WORKER_ID,
+                    current_epoch=current_epoch,
+                    total_epochs=total_epochs,
+                    loss=float(loss),
+                ),
+                timeout=2.0,
+            )
+        except grpc.RpcError:
+            pass
+
     try:
         print(
             f"[WORKER {WORKER_ID}] Ejecutando job {job_id} "
@@ -135,7 +149,7 @@ def run_job(stub, sem: threading.Semaphore, resp, active_jobs: set, lock: thread
         )
         try:
             cfg_obj = json.loads(resp.config_json) if resp.config_json else {}
-            out = execute_pipeline(job_id, resp.model_type, resp.seed, cfg_obj)
+            out = execute_pipeline(job_id, resp.model_type, resp.seed, cfg_obj, progress_callback=on_progress)
             metrics_payload = out.get("metrics", out)
             model_path = out.get("model_path", "")
             request = training_pb2.ReportResultRequest(
@@ -167,7 +181,6 @@ def run_job(stub, sem: threading.Semaphore, resp, active_jobs: set, lock: thread
                 flush=True,
             )
         except grpc.RpcError as exc:
-            # Coordinador inalcanzable: el heartbeat/timeout del coordinador reasignará el trabajo
             print(f"[WORKER {WORKER_ID}] No se pudo reportar job {job_id}: {exc.code()}", flush=True)
     finally:
         with lock:
@@ -182,14 +195,13 @@ def main():
     active_jobs: set = set()
     lock = threading.Lock()
     stop_event = threading.Event()
-    ready_event = threading.Event()  # empieza en False: no ready mientras arranca / carga datos
+    ready_event = threading.Event()
 
     threading.Thread(target=readiness_loop, args=(ready_event, stop_event), daemon=True).start()
     threading.Thread(
         target=heartbeat_loop, args=(stub, active_jobs, lock, ready_event, stop_event), daemon=True
     ).start()
 
-    # Bulkhead: un semáforo por modelo y un pool dimensionado a la suma de los límites
     semaphores = {m: threading.Semaphore(n) for m, n in MAX_CONCURRENT.items()}
     executor = ThreadPoolExecutor(max_workers=sum(MAX_CONCURRENT.values()), thread_name_prefix="job")
 
@@ -209,7 +221,7 @@ def main():
             pulled_any = False
             for model_type, sem in semaphores.items():
                 if not sem.acquire(blocking=False):
-                    continue  # compartimento lleno para este modelo
+                    continue
                 try:
                     resp = call_with_backoff(
                         lambda mt=model_type: stub.PullJob(

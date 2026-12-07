@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Monitor Distribuido - nuScenes ML</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f1f5f9; --muted: #94a3b8;
+      --green: #22c55e; --red: #ef4444; --amber: #f59e0b;
+      --blue: #3b82f6; --purple: #a855f7;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; display: inline-block; }
+    .bg-green { background: rgba(34,197,94,0.18); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
+    .bg-red { background: rgba(239,68,68,0.18); color: #f87171; border: 1px solid rgba(239,68,68,0.4); }
+    .bg-amber { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
+    .bg-blue { background: rgba(59,130,246,0.18); color: #60a5fa; border: 1px solid rgba(59,130,246,0.4); }
+    .bg-purple { background: rgba(168,85,247,0.18); color: #c084fc; border: 1px solid rgba(168,85,247,0.4); }
+    .bg-gray { background: rgba(148,163,184,0.15); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.3); }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; margin-bottom: 28px; }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .kpi-label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 2rem; font-weight: 700; margin-top: 4px; }
+
+    h2 { font-size: 1.15rem; margin: 24px 0 12px; color: #e2e8f0; }
+    .workers-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 14px; margin-bottom: 28px; }
+    .worker-card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .worker-card.dead { border-color: rgba(239,68,68,0.6); background: rgba(127,29,29,0.2); }
+    .worker-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .worker-meta { font-size: 0.85rem; color: var(--muted); line-height: 1.5; }
+
+    .table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
+    tr:last-child td { border-bottom: none; }
+    .progress-bar { width: 130px; height: 8px; background: #0f172a; border-radius: 99px; overflow: hidden; margin-top: 4px; }
+    .progress-fill { height: 100%; background: var(--blue); transition: width 0.3s ease; }
+    .mono { font-family: ui-monospace, monospace; font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Monitor Distribuido de Entrenamientos</h1>
+      <div id="sub-info" style="color:var(--muted);font-size:0.85rem;margin-top:4px;">Esperando stream gRPC...</div>
+    </div>
+    <span id="conn-badge" class="badge bg-amber">Conectando...</span>
+  </header>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-label">Pendientes</div><div id="c-pending" class="kpi-val" style="color:#cbd5e1">0</div></div>
+    <div class="kpi"><div class="kpi-label">Corriendo</div><div id="c-running" class="kpi-val" style="color:var(--blue)">0</div></div>
+    <div class="kpi"><div class="kpi-label">Terminados</div><div id="c-completed" class="kpi-val" style="color:var(--green)">0</div></div>
+    <div class="kpi"><div class="kpi-label">Reasignados (en cola / hist.)</div><div id="c-reassigned" class="kpi-val" style="color:var(--amber)">0</div></div>
+    <div class="kpi"><div class="kpi-label">Fallidos</div><div id="c-failed" class="kpi-val" style="color:var(--red)">0</div></div>
+  </div>
+
+  <h2>Nodos (Workers)</h2>
+  <div id="workers-grid" class="workers-grid"></div>
+
+  <h2>Cola y Avance de Trabajos</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Job ID</th>
+          <th>Fecha / Hora</th>
+          <th>Modelo / Config</th>
+          <th>Estado</th>
+          <th>Nodo / Intento</th>
+          <th>Avance (Épocas)</th>
+          <th>Curva de Loss</th>
+          <th>Métricas Finales</th>
+        </tr>
+      </thead>
+      <tbody id="jobs-body"></tbody>
+    </table>
+  </div>
+
+  <script>
+    function statusBadge(st, attempt, reassignedCount) {
+      const map = {
+        "PENDING": "bg-gray",
+        "RUNNING": "bg-blue",
+        "COMPLETED": "bg-green",
+        "FAILED": "bg-red",
+        "REASSIGNED": "bg-amber"
+      };
+      let html = `<span class="badge ${map[st] || 'bg-gray'}">${st}</span>`;
+      if (reassignedCount > 0 || attempt > 1) {
+        html += ` <span class="badge bg-purple" title="Reasignado por caída o timeout">REASIGNADO ×${Math.max(reassignedCount, attempt - 1)}</span>`;
+      }
+      return html;
+    }
+
+    function shortConfig(cfg) {
+      if (!cfg) return "";
+      if (cfg.model) return `${cfg.model} α=${cfg.alpha}`;
+      if (cfg.hidden_layers) return `capas=${JSON.stringify(cfg.hidden_layers)} lr=${cfg.lr}`;
+      if (cfg.filters) return `filtros=${cfg.filters} ${cfg.image_size}px lr=${cfg.lr}`;
+      return "";
+    }
+
+    function formatDateTime(ms) {
+      if (!ms || ms <= 0) return "—";
+      const d = new Date(ms);
+      return d.toLocaleDateString("es-MX", { day: "2-digit", month: "2-digit", year: "numeric" }) +
+             " " + d.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+    }
+
+    function formatTimeOnly(ms) {
+      if (!ms || ms <= 0) return "—";
+      return new Date(ms).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+    }
+
+    function sparkline(history) {
+      if (!history || history.length < 2) return '<span style="color:var(--muted)">—</span>';
+      const w = 110, h = 28, pad = 2;
+      const min = Math.min(...history), max = Math.max(...history);
+      const span = (max - min) || 1;
+      const pts = history.map((v, i) => {
+        const x = pad + (i / (history.length - 1)) * (w - 2 * pad);
+        const y = h - pad - ((v - min) / span) * (h - 2 * pad);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(" ");
+      return `<svg width="${w}" height="${h}" style="background:#0f172a;border-radius:4px;"><polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${pts}"/></svg>`;
+    }
+
+    function formatMetrics(m) {
+      if (!m || Object.keys(m).length === 0) return '<span style="color:var(--muted)">—</span>';
+      const parts = [];
+      if (m.val_rmse !== undefined) parts.push(`val_RMSE: <b>${m.val_rmse.toFixed(2)}</b>`);
+      if (m.val_r2 !== undefined) parts.push(`val_R²: <b>${m.val_r2.toFixed(3)}</b>`);
+      if (m.test_accuracy !== undefined) parts.push(`test_Acc: <b>${(m.test_accuracy * 100).toFixed(1)}%</b>`);
+      if (m.elapsed_sec !== undefined) parts.push(`${m.elapsed_sec}s`);
+      return parts.join(" · ");
+    }
+
+    function render(data) {
+      const badge = document.getElementById("conn-badge");
+      if (data.connected) {
+        badge.className = "badge bg-green";
+        badge.textContent = "Conectado (gRPC Streaming)";
+        document.getElementById("sub-info").textContent = "Última actualización: " + new Date(data.timestamp_ms).toLocaleTimeString();
+      } else {
+        badge.className = "badge bg-red";
+        badge.textContent = "Desconectado";
+        document.getElementById("sub-info").textContent = data.error || "Sin conexión con el coordinador";
+      }
+
+      const c = data.counts || {};
+      document.getElementById("c-pending").textContent = c.pending || 0;
+      document.getElementById("c-running").textContent = c.running || 0;
+      document.getElementById("c-completed").textContent = c.completed || 0;
+      document.getElementById("c-reassigned").textContent = `${c.reassigned || 0} / ${c.total_reassignments || 0}`;
+      document.getElementById("c-failed").textContent = c.failed || 0;
+
+      const wg = document.getElementById("workers-grid");
+      if (!data.workers || data.workers.length === 0) {
+        wg.innerHTML = `<div style="color:var(--muted)">Ningún nodo worker registrado aún.</div>`;
+      } else {
+        wg.innerHTML = data.workers.map(w => `
+          <div class="worker-card ${w.alive ? '' : 'dead'}">
+            <div class="worker-top">
+              <strong class="mono">${w.worker_id}</strong>
+              <span class="badge ${w.alive ? (w.ready ? 'bg-green' : 'bg-amber') : 'bg-red'}">
+                ${w.alive ? (w.ready ? 'VIVO · READY' : 'VIVO · NO READY') : 'CAÍDO'}
+              </span>
+            </div>
+            <div class="worker-meta">
+              Activos: <span class="mono">${w.active_job_ids.length ? w.active_job_ids.join(', ') : 'Libre'}</span><br>
+              CPU load: ${w.cpu_load} · RAM: ${w.memory_used_mb} MB<br>
+              Último heartbeat: hace ${w.seconds_since_seen}s
+            </div>
+          </div>
+        `).join("");
+      }
+
+      const tbody = document.getElementById("jobs-body");
+      const order = { RUNNING: 0, REASSIGNED: 1, PENDING: 2, FAILED: 3, COMPLETED: 4 };
+      const sortedJobs = [...(data.jobs || [])].sort((a, b) => {
+        const d = (order[a.status] ?? 9) - (order[b.status] ?? 9);
+        return d !== 0 ? d : (b.created_at_ms - a.created_at_ms);
+      });
+
+      tbody.innerHTML = sortedJobs.map(j => {
+        const pct = j.total_epochs > 0 ? Math.min(100, Math.round((j.current_epoch / j.total_epochs) * 100)) : (j.status === "COMPLETED" ? 100 : 0);
+        const epochLabel = j.total_epochs > 0 ? `Época ${j.current_epoch}/${j.total_epochs} (loss: ${j.current_loss.toFixed(4)})` : (j.status === "COMPLETED" ? "100%" : "—");
+        const timeInfo = j.created_at_ms > 0
+          ? `<div>Env: ${formatDateTime(j.created_at_ms)}</div>
+             <div style="color:var(--muted);font-size:0.75rem">Ini: ${formatTimeOnly(j.started_at_ms)} · Fin: ${formatTimeOnly(j.finished_at_ms)}</div>`
+          : `<span style="color:var(--muted)">— (previo)</span>`;
+
+        return `
+          <tr>
+            <td class="mono">${j.job_id}</td>
+            <td style="font-size:0.78rem;white-space:nowrap">${timeInfo}</td>
+            <td><b>${j.model_type}</b><div style="font-size:0.76rem;color:var(--muted)">${shortConfig(j.config)}</div></td>
+            <td>${statusBadge(j.status, j.attempt, j.reassigned_count)}</td>
+            <td class="mono">${j.worker_id || '—'} <span style="color:var(--muted)">(#${j.attempt})</span></td>
+            <td>
+              <div style="font-size:0.78rem">${epochLabel}</div>
+              <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+            </td>
+            <td>${sparkline(j.loss_history)}</td>
+            <td>${j.error_message ? `<span style="color:#f87171">${j.error_message}</span>` : formatMetrics(j.metrics)}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    fetch("/api/snapshot").then(r => r.json()).then(render).catch(() => {});
+    const evtSource = new EventSource("/api/events");
+    evtSource.onmessage = (e) => render(JSON.parse(e.data));
+    evtSource.onerror = () => {
+      document.getElementById("conn-badge").className = "badge bg-red";
+      document.getElementById("conn-badge").textContent = "Reconectando Dashboard...";
+    };
+  </script>
+</body>
+</html>

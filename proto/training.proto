@@ -88,10 +88,74 @@ message ReportResultResponse {
   string reason = 2;
 }
 
+message ProgressRequest {
+  string job_id = 1;
+  string worker_id = 2;
+  int32 current_epoch = 3;
+  int32 total_epochs = 4;
+  double loss = 5;
+}
+
+message ProgressResponse {
+  bool acknowledged = 1;
+}
+
+message StreamEventsRequest {
+  int32 interval_ms = 1;
+}
+
+message WorkerSnapshot {
+  string worker_id = 1;
+  bool ready = 2;
+  bool alive = 3;
+  repeated string active_job_ids = 4;
+  double cpu_load = 5;
+  double memory_used_mb = 6;
+  double seconds_since_seen = 7;
+}
+
+message JobSnapshot {
+  string job_id = 1;
+  ModelType model_type = 2;
+  JobStatus status = 3;
+  int32 attempt = 4;
+  string worker_id = 5;
+  int32 current_epoch = 6;
+  int32 total_epochs = 7;
+  double current_loss = 8;
+  string metrics_json = 9;
+  string error_message = 10;
+  string config_json = 11;
+  repeated double loss_history = 12;
+  int32 reassigned_count = 13;
+  int64 created_at_ms = 14;
+  int64 started_at_ms = 15;
+  int64 finished_at_ms = 16;
+}
+
+message QueueCounts {
+  int32 pending = 1;
+  int32 running = 2;
+  int32 completed = 3;
+  int32 failed = 4;
+  int32 reassigned = 5;
+  int32 total = 6;
+  int32 total_reassignments = 7;
+}
+
+message SystemSnapshot {
+  int64 timestamp_ms = 1;
+  QueueCounts counts = 2;
+  repeated WorkerSnapshot workers = 3;
+  repeated JobSnapshot jobs = 4;
+}
+
 service TrainingCoordinator {
   rpc SubmitTraining (TrainRequest) returns (SubmitResponse);
   rpc GetJobStatus (JobStatusRequest) returns (JobStatusResponse);
   rpc SendHeartbeat (HeartbeatRequest) returns (HeartbeatResponse);
   rpc PullJob (PullJobRequest) returns (PullJobResponse);
   rpc ReportResult (ReportResultRequest) returns (ReportResultResponse);
+  rpc ReportProgress (ProgressRequest) returns (ProgressResponse);
+  rpc StreamSystemEvents (StreamEventsRequest) returns (stream SystemSnapshot);
 }

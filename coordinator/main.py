@@ -9,7 +9,6 @@ from pathlib import Path
 
 import grpc
 
-# Asegura que se importen los módulos generados por protoc en coordinator/
 CURRENT_DIR = Path(__file__).resolve().parent
 if str(CURRENT_DIR) not in sys.path:
     sys.path.insert(0, str(CURRENT_DIR))
@@ -22,27 +21,29 @@ PORT = int(os.getenv("COORDINATOR_PORT", "50051"))
 STATE_DIR = Path(os.getenv("STATE_DIR", "/app/artifacts/state"))
 HEARTBEAT_TIMEOUT_SEC = float(os.getenv("HEARTBEAT_TIMEOUT_SEC", "15.0"))
 MONITOR_INTERVAL_SEC = float(os.getenv("MONITOR_INTERVAL_SEC", "3.0"))
-
-# Máximo de intentos por trabajo (cubre reasignaciones por timeout/caída y reintentos de FAILED)
 MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
 
-# Plazo máximo por trabajo según modelo (segundos). Aunque el nodo siga mandando heartbeat,
-# si el trabajo supera este plazo se reasigna.
 JOB_TIMEOUT_SEC = {
     "linear_regression": float(os.getenv("JOB_TIMEOUT_LINEAR_SEC", "60")),
     "mlp": float(os.getenv("JOB_TIMEOUT_MLP_SEC", "300")),
     "cnn": float(os.getenv("JOB_TIMEOUT_CNN_SEC", "900")),
 }
 
-# Marca que el worker pone al inicio del error para indicar causa pasajera (reintentable)
 TRANSIENT_PREFIX = "[TRANSIENT]"
-# Estados en los que un trabajo está disponible para ser tomado por un worker
 QUEUED_STATES = ("PENDING", "REASSIGNED")
 
 VALID_MODELS = {
     training_pb2.LINEAR_REGRESSION: "linear_regression",
     training_pb2.MLP: "mlp",
     training_pb2.CNN: "cnn",
+}
+
+STATUS_MAP = {
+    "PENDING": training_pb2.PENDING,
+    "RUNNING": training_pb2.RUNNING,
+    "COMPLETED": training_pb2.COMPLETED,
+    "FAILED": training_pb2.FAILED,
+    "REASSIGNED": training_pb2.REASSIGNED,
 }
 
 
@@ -84,7 +85,6 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         self.state_file = STATE_DIR / "coordinator_state.json"
 
-        # Estructura en memoria respaldada en disco
         self.jobs: dict[str, dict] = {}
         self.pending_queue: list[str] = []
         self.workers: dict[str, dict] = {}
@@ -100,8 +100,14 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
             self.jobs = data.get("jobs", {})
             self.pending_queue = data.get("pending_queue", [])
-            # Al reiniciar el coordinador, los trabajos que estaban RUNNING vuelven a PENDING
             for job_id, job in self.jobs.items():
+                job.setdefault("current_epoch", 0)
+                job.setdefault("total_epochs", 0)
+                job.setdefault("current_loss", 0.0)
+                job.setdefault("loss_history", [])
+                job.setdefault("reassigned_count", 0)
+                job.setdefault("created_at", 0.0)
+                job.setdefault("finished_at", 0.0)
                 if job.get("status") == "RUNNING":
                     job["status"] = "PENDING"
                     job["worker_id"] = ""
@@ -122,19 +128,19 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
         os.replace(tmp_file, self.state_file)
 
     def _requeue_or_fail_unlocked(self, job_id: str, reason: str, front: bool = True) -> None:
-        """Devuelve un trabajo a la cola como REASSIGNED, o lo marca FAILED si agotó sus intentos.
-        Debe llamarse con self.lock tomado."""
         job = self.jobs[job_id]
         job["worker_id"] = ""
         job["started_at"] = 0.0
         if job["attempt"] >= MAX_ATTEMPTS:
             job["status"] = "FAILED"
+            job["finished_at"] = time.time()
             job["error_message"] = f"Intentos agotados ({job['attempt']}/{MAX_ATTEMPTS}). Último motivo: {reason}"
             if job_id in self.pending_queue:
                 self.pending_queue.remove(job_id)
             print(f"[COORDINATOR] Job {job_id} FAILED definitivo: {reason}", flush=True)
             return
         job["status"] = "REASSIGNED"
+        job["reassigned_count"] = job.get("reassigned_count", 0) + 1
         job["error_message"] = reason
         if job_id not in self.pending_queue:
             if front:
@@ -153,7 +159,6 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
             with self.lock:
                 changed = False
 
-                # (a) Nodos caídos: sin heartbeat dentro del plazo
                 for worker_id, info in self.workers.items():
                     if info.get("alive") and (now - info.get("last_seen", now)) > HEARTBEAT_TIMEOUT_SEC:
                         info["alive"] = False
@@ -163,7 +168,6 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
                                 self._requeue_or_fail_unlocked(job_id, f"caída del nodo {worker_id}")
                                 changed = True
 
-                # (b) Timeout por trabajo: el nodo sigue vivo (heartbeat) pero el trabajo se pasó del plazo
                 for job_id, job in self.jobs.items():
                     if job.get("status") != "RUNNING":
                         continue
@@ -196,13 +200,13 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
         seed = request.seed if request.seed != 0 else 42
 
         created_or_existing_ids = []
+        now = time.time()
         with self.lock:
             for cfg in configs:
                 job_id = canonical_job_id(request.model_type, dataset_version, seed, cfg)
                 created_or_existing_ids.append(job_id)
 
                 if job_id in self.jobs:
-                    # Idempotencia: ya existe este trabajo exacto
                     continue
 
                 self.jobs[job_id] = {
@@ -218,6 +222,13 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
                     "model_artifact_path": "",
                     "error_message": "",
                     "started_at": 0.0,
+                    "created_at": now,
+                    "finished_at": 0.0,
+                    "current_epoch": 0,
+                    "total_epochs": int(cfg.get("epochs", 0)) if isinstance(cfg, dict) else 0,
+                    "current_loss": 0.0,
+                    "loss_history": [],
+                    "reassigned_count": 0,
                 }
                 self.pending_queue.append(job_id)
 
@@ -234,17 +245,10 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
             if not job:
                 context.abort(grpc.StatusCode.NOT_FOUND, f"job_id {request.job_id} no encontrado.")
 
-            status_map = {
-                "PENDING": training_pb2.PENDING,
-                "RUNNING": training_pb2.RUNNING,
-                "COMPLETED": training_pb2.COMPLETED,
-                "FAILED": training_pb2.FAILED,
-                "REASSIGNED": training_pb2.REASSIGNED,
-            }
             return training_pb2.JobStatusResponse(
                 job_id=job["job_id"],
                 model_type=job["model_type"],
-                status=status_map.get(job["status"], training_pb2.JOB_STATUS_UNSPECIFIED),
+                status=STATUS_MAP.get(job["status"], training_pb2.JOB_STATUS_UNSPECIFIED),
                 attempt=job["attempt"],
                 worker_id=job["worker_id"],
                 metrics_json=job["metrics_json"],
@@ -298,13 +302,25 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
 
         return training_pb2.PullJobResponse(has_job=False)
 
+    def ReportProgress(self, request, context):
+        with self.lock:
+            job = self.jobs.get(request.job_id)
+            if job and job.get("status") == "RUNNING" and job.get("worker_id") == request.worker_id:
+                job["current_epoch"] = request.current_epoch
+                job["total_epochs"] = request.total_epochs
+                job["current_loss"] = request.loss
+                hist = job.setdefault("loss_history", [])
+                hist.append(round(float(request.loss), 6))
+                if len(hist) > 100:
+                    del hist[:-100]
+        return training_pb2.ProgressResponse(acknowledged=True)
+
     def ReportResult(self, request, context):
         with self.lock:
             job = self.jobs.get(request.job_id)
             if not job:
                 return training_pb2.ReportResultResponse(accepted=False, reason="job_id desconocido")
 
-            # Resultado único: si ya completó o el intento/worker ya no es el vigente, se descarta
             if job["status"] == "COMPLETED":
                 return training_pb2.ReportResultResponse(accepted=False, reason="trabajo ya completado")
             if job["status"] != "RUNNING" or job["attempt"] != request.attempt or job["worker_id"] != request.worker_id:
@@ -315,26 +331,99 @@ class CoordinatorService(training_pb2_grpc.TrainingCoordinatorServicer):
 
             if request.success:
                 job["status"] = "COMPLETED"
+                job["finished_at"] = time.time()
                 job["metrics_json"] = request.metrics_json
                 job["model_artifact_path"] = request.model_artifact_path
                 job["error_message"] = ""
+                if job.get("total_epochs", 0) > 0:
+                    job["current_epoch"] = job["total_epochs"]
             else:
                 err = request.error_message or "error desconocido"
                 is_transient = err.startswith(TRANSIENT_PREFIX)
                 if is_transient and job["attempt"] < MAX_ATTEMPTS:
-                    # Causa pasajera: reintento al final de la cola
                     self._requeue_or_fail_unlocked(job["job_id"], err, front=False)
                 else:
                     job["status"] = "FAILED"
+                    job["finished_at"] = time.time()
                     job["error_message"] = err
                     job["started_at"] = 0.0
 
             self._save_state_unlocked()
             return training_pb2.ReportResultResponse(accepted=True, reason="resultado registrado")
 
+    def _build_snapshot(self) -> training_pb2.SystemSnapshot:
+        now = time.time()
+        with self.lock:
+            counts_dict = {"PENDING": 0, "RUNNING": 0, "COMPLETED": 0, "FAILED": 0, "REASSIGNED": 0}
+            total_reassignments = 0
+            job_snaps = []
+
+            for job in self.jobs.values():
+                st = job.get("status", "PENDING")
+                if st in counts_dict:
+                    counts_dict[st] += 1
+                total_reassignments += int(job.get("reassigned_count", 0))
+                job_snaps.append(
+                    training_pb2.JobSnapshot(
+                        job_id=job["job_id"],
+                        model_type=job["model_type"],
+                        status=STATUS_MAP.get(st, training_pb2.JOB_STATUS_UNSPECIFIED),
+                        attempt=job.get("attempt", 0),
+                        worker_id=job.get("worker_id", ""),
+                        current_epoch=job.get("current_epoch", 0),
+                        total_epochs=job.get("total_epochs", 0),
+                        current_loss=float(job.get("current_loss", 0.0)),
+                        metrics_json=job.get("metrics_json", ""),
+                        error_message=job.get("error_message", ""),
+                        config_json=json.dumps(job.get("config", {})),
+                        loss_history=list(job.get("loss_history", [])),
+                        reassigned_count=int(job.get("reassigned_count", 0)),
+                        created_at_ms=int(job.get("created_at", 0.0) * 1000),
+                        started_at_ms=int(job.get("started_at", 0.0) * 1000),
+                        finished_at_ms=int(job.get("finished_at", 0.0) * 1000),
+                    )
+                )
+
+            worker_snaps = []
+            for w in self.workers.values():
+                worker_snaps.append(
+                    training_pb2.WorkerSnapshot(
+                        worker_id=w["worker_id"],
+                        ready=bool(w.get("ready", False)),
+                        alive=bool(w.get("alive", False)),
+                        active_job_ids=list(w.get("active_job_ids", [])),
+                        cpu_load=float(w.get("cpu_load", 0.0)),
+                        memory_used_mb=float(w.get("memory_used_mb", 0.0)),
+                        seconds_since_seen=round(now - w.get("last_seen", now), 1),
+                    )
+                )
+
+            counts = training_pb2.QueueCounts(
+                pending=counts_dict["PENDING"],
+                running=counts_dict["RUNNING"],
+                completed=counts_dict["COMPLETED"],
+                failed=counts_dict["FAILED"],
+                reassigned=counts_dict["REASSIGNED"],
+                total=len(self.jobs),
+                total_reassignments=total_reassignments,
+            )
+
+        return training_pb2.SystemSnapshot(
+            timestamp_ms=int(now * 1000),
+            counts=counts,
+            workers=worker_snaps,
+            jobs=job_snaps,
+        )
+
+    def StreamSystemEvents(self, request, context):
+        interval_sec = max(0.5, min(5.0, (request.interval_ms or 1000) / 1000.0))
+        while context.is_active():
+            yield self._build_snapshot()
+            time.sleep(interval_sec)
+
 
 def serve():
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=16))
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=32))
     training_pb2_grpc.add_TrainingCoordinatorServicer_to_server(CoordinatorService(), server)
     server.add_insecure_port(f"{HOST}:{PORT}")
     server.start()
