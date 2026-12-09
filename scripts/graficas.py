@@ -13,6 +13,16 @@ ARTIFACTS_DIR = ROOT_DIR / "artifacts"
 PLOTS_DIR = ARTIFACTS_DIR / "plots"
 
 
+def _shorten_label(name: str) -> str:
+    return (
+        str(name)
+        .replace("human.pedestrian.", "ped.")
+        .replace("movable_object.", "mov.")
+        .replace("static_object.", "stat.")
+        .replace("vehicle.", "veh.")
+    )
+
+
 def plot_sample_crops():
     crops_path = DATA_DIR / "recortes.npy"
     meta_path = DATA_DIR / "recortes_meta.csv"
@@ -22,9 +32,11 @@ def plot_sample_crops():
 
     crops = np.load(crops_path)
     meta = pd.read_csv(meta_path)
-    classes = ["vehiculo", "peaton", "otros"]
+    classes = meta["label"].value_counts().head(6).index.tolist()
 
-    fig, axes = plt.subplots(3, 5, figsize=(11, 7))
+    fig, axes = plt.subplots(len(classes), 5, figsize=(11, max(5, len(classes) * 1.9)))
+    if len(classes) == 1:
+        axes = np.array([axes])
     for row, cls in enumerate(classes):
         idxs = meta.index[meta["label"] == cls].to_numpy()
         for col in range(5):
@@ -33,9 +45,10 @@ def plot_sample_crops():
             if col < len(idxs):
                 ax.imshow(crops[idxs[col]])
             if col == 0:
-                ax.set_title(f"Clase: {cls}", loc="left", fontsize=11, fontweight="bold")
+                ax.set_title(f"Clase: {_shorten_label(cls)}", loc="left", fontsize=10, fontweight="bold")
 
-    plt.suptitle("Muestras de recortes extraídos de nuScenes (64x64)", fontsize=13)
+    total_cls = meta["label"].nunique()
+    plt.suptitle(f"Muestras de recortes de nuScenes (64x64) — Top {len(classes)} de {total_cls} clases", fontsize=13)
     plt.tight_layout()
     out = PLOTS_DIR / "muestras_nuscenes.png"
     plt.savefig(out, dpi=150)
@@ -45,8 +58,6 @@ def plot_sample_crops():
 
 def load_all_job_metrics() -> list[dict]:
     by_id: dict[str, dict] = {}
-
-    # 1. Desde artifacts/jobs/*/metrics.json (si corrieron workers locales)
     jobs_dir = ARTIFACTS_DIR / "jobs"
     if jobs_dir.exists():
         for f in sorted(jobs_dir.glob("*/metrics.json")):
@@ -57,7 +68,6 @@ def load_all_job_metrics() -> list[dict]:
             except Exception:
                 pass
 
-    # 2. Desde coordinator_state.json (incluye lo que corrieron PCs externas)
     state_file = ARTIFACTS_DIR / "state" / "coordinator_state.json"
     if state_file.exists():
         try:
@@ -69,7 +79,6 @@ def load_all_job_metrics() -> list[dict]:
         except Exception:
             pass
 
-    # 3. Desde artifacts/benchmarks/dist_*.json
     bench_dir = ARTIFACTS_DIR / "benchmarks"
     if bench_dir.exists():
         for f in sorted(bench_dir.glob("dist_*.json")):
@@ -91,28 +100,46 @@ def plot_confusion_matrices(jobs: list[dict]):
         return
 
     best_cnn = max(cnns, key=lambda j: j.get("test_accuracy", 0.0))
-    cm = np.array(best_cnn["test_confusion_matrix"])
-    classes = ["vehiculo", "peaton", "otros"]
+    cm_val = np.array(best_cnn.get("val_confusion_matrix") or 0)
+    cm_test = np.array(best_cnn["test_confusion_matrix"])
+    cm = cm_val + cm_test if cm_val.shape == cm_test.shape else cm_test
+    classes = best_cnn.get("classes") or ["vehiculo", "peaton", "otros"]
+    short_labels = [_shorten_label(c) for c in classes]
+    n = len(short_labels)
 
-    fig, ax = plt.subplots(figsize=(6, 5))
+    fig, ax = plt.subplots(figsize=(max(6.5, n * 0.58), max(5.5, n * 0.50)))
     im = ax.imshow(cm, cmap="Blues")
-    plt.colorbar(im, ax=ax)
-    ax.set_xticks(range(len(classes)))
-    ax.set_xticklabels(classes)
-    ax.set_yticks(range(len(classes)))
-    ax.set_yticklabels(classes)
-    ax.set_xlabel("Predicción")
-    ax.set_ylabel("Real")
+    plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    ax.set_xticks(range(n))
+    ax.set_xticklabels(short_labels, rotation=45 if n > 4 else 0, ha="right" if n > 4 else "center", fontsize=8 if n > 6 else 10)
+    ax.set_yticks(range(n))
+    ax.set_yticklabels(short_labels, fontsize=8 if n > 6 else 10)
+
+    # Cuadrícula sutil para distinguir cada una de las 18x18 celdas
+    ax.set_xticks(np.arange(-0.5, n, 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, n, 1), minor=True)
+    ax.grid(which="minor", color="#cbd5e1", linestyle="-", linewidth=0.6)
+    ax.tick_params(which="minor", bottom=False, left=False)
+
+    ax.set_xlabel("Predicción (Categoría del objeto)")
+    ax.set_ylabel("Real (Categoría del objeto)")
     ax.set_title(
-        f"Matriz de Confusión CNN (test_acc={best_cnn.get('test_accuracy', 0)*100:.1f}%)\n"
-        f"job_id={best_cnn['job_id']}"
+        f"Matriz de Confusión CNN — {n} clases (Exactitud en Test: {best_cnn.get('test_accuracy', 0)*100:.1f}%)\n"
+        f"filtros={best_cnn.get('filters')}, {best_cnn.get('image_size')}px, job_id={best_cnn['job_id']}"
     )
 
     thresh = cm.max() / 2.0 if cm.size else 0
+    font_sz = 7 if n > 10 else 11
     for i in range(cm.shape[0]):
         for j in range(cm.shape[1]):
-            ax.text(j, i, str(cm[i, j]), ha="center", va="center",
-                    color="white" if cm[i, j] > thresh else "black", fontsize=12, fontweight="bold")
+            val = cm[i, j]
+            if val == 0:
+                ax.text(j, i, "0", ha="center", va="center", color="#94a3b8", fontsize=6.5)
+            else:
+                ax.text(j, i, str(val), ha="center", va="center",
+                        color="white" if val > thresh else "black", fontsize=font_sz, fontweight="bold")
+            ax.text(j, i, str(val), ha="center", va="center",
+                    color="white" if val > thresh else "black", fontsize=font_sz, fontweight="bold")
 
     plt.tight_layout()
     out = PLOTS_DIR / "matriz_confusion_cnn.png"
@@ -128,25 +155,32 @@ def plot_linear_vs_mlp(jobs: list[dict]):
         print("[PLOTS] Saltando comparación Lineal vs MLP: sin métricas.")
         return
 
-    labels, rmses, colors = [], [], []
+    labels, rmses, r2s, colors = [], [], [], []
+    target_var = "num_lidar_pts"
     if lineals:
         best_lin = min(lineals, key=lambda j: j.get("test_rmse", 1e9))
+        target_var = best_lin.get("target", target_var)
         labels.append(f"Mejor Lineal\n({best_lin.get('variant')}, α={best_lin.get('alpha')})")
         rmses.append(best_lin["test_rmse"])
+        r2s.append(best_lin.get("test_r2", 0.0))
         colors.append("#3b82f6")
     if mlps:
         best_mlp = min(mlps, key=lambda j: j.get("test_rmse", 1e9))
+        target_var = best_mlp.get("target", target_var)
         labels.append(f"Mejor MLP\n(capas={best_mlp.get('hidden_layers')}, lr={best_mlp.get('lr')})")
         rmses.append(best_mlp["test_rmse"])
+        r2s.append(best_mlp.get("test_r2", 0.0))
         colors.append("#a855f7")
 
-    fig, ax = plt.subplots(figsize=(7, 4.5))
-    bars = ax.bar(labels, rmses, color=colors, width=0.5)
-    ax.set_ylabel("Test RMSE (menor es mejor)")
-    ax.set_title("Comparación de Error (RMSE en Test): Regresión Lineal vs MLP")
-    offset = max(rmses) * 0.02 if rmses else 1
-    for bar, val in zip(bars, rmses):
-        ax.text(bar.get_x() + bar.get_width() / 2, val + offset, f"{val:.2f}", ha="center", fontweight="bold")
+    fig, ax = plt.subplots(figsize=(7.5, 5))
+    bars = ax.bar(labels, rmses, color=colors, width=0.45)
+    ax.set_ylabel(f"Error RMSE en Prueba sobre '{target_var}' (menor es mejor)")
+    ax.set_title(f"Predicción de Puntos LiDAR ({target_var}): Regresión Lineal vs MLP")
+    ax.set_ylim(0, max(rmses) * 1.25 if rmses else 100)
+    offset = max(rmses) * 0.03 if rmses else 1
+    for bar, val, r2 in zip(bars, rmses, r2s):
+        ax.text(bar.get_x() + bar.get_width() / 2, val + offset,
+                f"RMSE: {val:.2f}\n(R² = {r2:.3f})", ha="center", fontweight="bold")
 
     plt.tight_layout()
     out = PLOTS_DIR / "comparacion_lineal_vs_mlp.png"
@@ -186,7 +220,8 @@ def plot_speedup():
     fig, ax = plt.subplots(figsize=(8, 4.8))
     bars = ax.bar(labels, times, color=["#64748b"] + ["#22c55e"] * (len(labels) - 1))
     ax.set_ylabel("Tiempo total (segundos)")
-    ax.set_title("Reducción de Tiempo de Entrenamiento (Conjunto de Referencia)")
+    ax.set_title("Reducción de Tiempo de Entrenamiento (Conjunto de Referencia: 34 trabajos)")
+    ax.set_ylim(0, max(times) * 1.18 if times else 100)
     for bar, t, pct in zip(bars, times, pcts):
         txt = f"{t:.1f}s" if pct == 0 else f"{t:.1f}s\n(-{pct:.1f}%)"
         ax.text(bar.get_x() + bar.get_width() / 2, t + max(times) * 0.02, txt, ha="center", fontweight="bold")

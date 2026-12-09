@@ -165,7 +165,7 @@ def main():
                 crop_arr = extract_crop_for_annotation(nusc, sample, ann_token, crop_size=args.crop_size)
                 if crop_arr is not None:
                     crops.append(crop_arr)
-                    crop_labels.append(cat_group)
+                    crop_labels.append(cat_raw)
                     crop_splits.append(split)
 
             sample_token = sample["next"]

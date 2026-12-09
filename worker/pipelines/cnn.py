@@ -12,9 +12,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-CLASSES = ["vehiculo", "peaton", "otros"]
-LABEL_TO_IDX = {c: i for i, c in enumerate(CLASSES)}
-
 
 def _set_seed(seed: int) -> None:
     random.seed(seed)
@@ -47,11 +44,21 @@ def _resize_images(imgs: np.ndarray, target_size: int) -> np.ndarray:
             arr_resized = np.asarray(im, dtype=np.float32)
         else:
             arr_resized = arr.astype(np.float32)
-        # Normalización a [0, 1] y formato NCHW
         arr_chw = np.transpose(arr_resized / 255.0, (2, 0, 1))
         resized_list.append(arr_chw)
 
     return np.stack(resized_list, axis=0).astype(np.float32)
+
+
+def _predict_batches(model: nn.Module, x_np: np.ndarray, batch_size: int, device: torch.device) -> np.ndarray:
+    if len(x_np) == 0:
+        return np.empty((0,), dtype=np.int64)
+    preds = []
+    for i in range(0, len(x_np), batch_size):
+        xb = torch.from_numpy(x_np[i : i + batch_size]).to(device)
+        logits = model(xb)
+        preds.append(torch.argmax(logits, dim=1).cpu().numpy())
+    return np.concatenate(preds, axis=0)
 
 
 class SimpleCropCNN(nn.Module):
@@ -104,17 +111,24 @@ def run_cnn_pipeline(
     image_size = int(config.get("image_size", 64))
     batch_size = int(config.get("batch_size", 32))
 
-    valid_mask = meta["label"].isin(LABEL_TO_IDX.keys())
+    # Lee dinámicamente todas las clases presentes (ej. las 18 de nuScenes)
+    classes = sorted(meta["label"].dropna().astype(str).unique().tolist())
+    label_to_idx = {c: i for i, c in enumerate(classes)}
+    all_label_indices = list(range(len(classes)))
+
+    valid_mask = meta["label"].isin(label_to_idx.keys())
     crops = crops[valid_mask.to_numpy()]
     meta = meta[valid_mask].reset_index(drop=True)
-    y_all = meta["label"].map(LABEL_TO_IDX).to_numpy(dtype=np.int64)
+    y_all = meta["label"].map(label_to_idx).to_numpy(dtype=np.int64)
     splits = meta["split"].to_numpy()
 
     X_all = _resize_images(crops, image_size)
+    del crops
 
     X_tr, y_tr = X_all[splits == "train"], y_all[splits == "train"]
     X_va, y_va = X_all[splits == "val"], y_all[splits == "val"]
     X_te, y_te = X_all[splits == "test"], y_all[splits == "test"]
+    del X_all
 
     train_loader = DataLoader(
         TensorDataset(torch.from_numpy(X_tr), torch.from_numpy(y_tr)),
@@ -123,7 +137,7 @@ def run_cnn_pipeline(
         generator=torch.Generator().manual_seed(seed),
     )
 
-    model = SimpleCropCNN(filters=filters, num_blocks=num_blocks, num_classes=len(CLASSES)).to(device)
+    model = SimpleCropCNN(filters=filters, num_blocks=num_blocks, num_classes=len(classes)).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.CrossEntropyLoss()
 
@@ -165,15 +179,15 @@ def run_cnn_pipeline(
 
     model.eval()
     with torch.no_grad():
-        val_logits = model(torch.from_numpy(X_va).to(device))
-        val_pred = torch.argmax(val_logits, dim=1).cpu().numpy()
-
-        test_logits = model(torch.from_numpy(X_te).to(device))
-        test_pred = torch.argmax(test_logits, dim=1).cpu().numpy()
+        eval_bs = max(batch_size, 128)
+        val_pred = _predict_batches(model, X_va, eval_bs, device)
+        test_pred = _predict_batches(model, X_te, eval_bs, device)
 
     metrics = {
         "job_id": job_id,
         "model_type": "cnn",
+        "num_classes": len(classes),
+        "classes": classes,
         "filters": filters,
         "num_blocks": num_blocks,
         "lr": lr,
@@ -182,9 +196,9 @@ def run_cnn_pipeline(
         "seed": seed,
         "final_train_loss": round(last_loss, 6),
         "val_accuracy": float(accuracy_score(y_va, val_pred)) if len(y_va) > 0 else 0.0,
-        "val_confusion_matrix": confusion_matrix(y_va, val_pred, labels=[0, 1, 2]).tolist() if len(y_va) > 0 else [],
+        "val_confusion_matrix": confusion_matrix(y_va, val_pred, labels=all_label_indices).tolist() if len(y_va) > 0 else [],
         "test_accuracy": float(accuracy_score(y_te, test_pred)) if len(y_te) > 0 else 0.0,
-        "test_confusion_matrix": confusion_matrix(y_te, test_pred, labels=[0, 1, 2]).tolist() if len(y_te) > 0 else [],
+        "test_confusion_matrix": confusion_matrix(y_te, test_pred, labels=all_label_indices).tolist() if len(y_te) > 0 else [],
         "elapsed_sec": round(time.perf_counter() - t0, 4),
     }
 

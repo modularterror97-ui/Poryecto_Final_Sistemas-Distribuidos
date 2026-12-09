@@ -1,0 +1,96 @@
+\documentclass[tikz,border=12pt]{standalone}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usetikzlibrary{arrows.meta,positioning}
+
+\definecolor{navy}{HTML}{183B56}
+\definecolor{blue}{HTML}{EAF2F8}
+\definecolor{teal}{HTML}{E6F3EF}
+\definecolor{gold}{HTML}{FFF4D8}
+\definecolor{violet}{HTML}{F0EBF8}
+\definecolor{ink}{HTML}{263746}
+\definecolor{muted}{HTML}{607383}
+
+\tikzset{
+  >={Stealth[length=2mm]},
+  panel/.style={
+    draw=navy!35, line width=0.8pt, rounded corners=3mm,
+    fill=white, inner sep=10pt
+  },
+  card/.style={
+    draw=navy!25, line width=0.7pt, rounded corners=2mm,
+    text width=3.25cm, align=center, text=ink, inner sep=7pt
+  },
+  heading/.style={font=\sffamily\bfseries\large, text=navy},
+  subheading/.style={font=\sffamily\small, text=muted},
+  link/.style={draw=navy, line width=1pt, -{Stealth[length=2mm]}},
+  duplex/.style={draw=navy, line width=1pt, {Stealth[length=2mm]}-{Stealth[length=2mm]}},
+  linklabel/.style={font=\scriptsize, text=ink, fill=white, inner sep=3pt, align=center}
+}
+
+\begin{document}
+\begin{tikzpicture}[font=\sffamily]
+  \node[font=\sffamily\bfseries\LARGE,text=navy] at (9.1,8.35)
+    {Entrenamiento distribuido};
+  \node[subheading] at (9.1,7.92)
+    {Pipelines de ML sobre nuScenes mini};
+
+  % Main workflow
+  \node[panel,minimum width=3.0cm,minimum height=2.1cm] (client) at (1.8,5.55) {};
+  \node[heading] at (1.8,6.12) {Cliente};
+  \node[font=\sffamily\small,text=ink,align=center,text width=2.55cm] at (1.8,5.45)
+    {Envia job\\Consulta estado};
+
+  \node[panel,minimum width=4.5cm,minimum height=4.0cm] (coordinator) at (7.0,5.55) {};
+  \node[heading] at (7.0,7.08) {Coordinador};
+  \node[font=\sffamily\small,text=ink,align=center,text width=3.9cm] at (7.0,5.2) {
+    API gRPC: submit / status\\
+    Grid search + idempotencia\\
+    job\_id determinista\\
+    Cola persistente en JSON\\
+    Heartbeat, timeout y retry
+  };
+
+  \node[panel,minimum width=5.0cm,minimum height=4.0cm] (workers) at (13.7,5.55) {};
+  \node[heading] at (13.7,7.25) {Workers};
+  \node[subheading] at (13.7,6.88) {Pool Docker: 1, 2 o 4 nodos};
+  \node[card,fill=teal,text width=1.85cm,minimum width=2.05cm,minimum height=2.25cm,
+    font=\sffamily\small] (workerone) at (12.45,5.3) {
+    \textbf{Worker 1}\\[3pt]
+    Lineal / MLP / CNN\\[3pt]
+    Datos locales\\
+    Modelos + checkpoints
+  };
+  \node[card,fill=teal,text width=1.85cm,minimum width=2.05cm,minimum height=2.25cm,
+    font=\sffamily\small] (workertwo) at (14.95,5.3) {
+    \textbf{Workers 2-4}\\[3pt]
+    Lineal / MLP / CNN\\[3pt]
+    Datos locales\\
+    Bulkhead por modelo
+  };
+
+  \draw[link] (client.east) -- node[linklabel,above] {gRPC} (coordinator.west);
+  \draw[duplex] (coordinator.east) -- node[linklabel,above] {gRPC} (workers.west);
+
+  % Independent monitoring dashboard
+  \node[panel,minimum width=4.2cm,minimum height=1.65cm] (dashboard) at (7.0,2.1) {};
+  \node[heading] at (7.0,2.65) {Dashboard};
+  \node[font=\sffamily\small,text=ink,align=center,text width=3.65cm] at (7.0,1.92)
+    {Contenedor independiente\\Snapshots en vivo};
+  \node[card,fill=blue,text width=2.35cm,minimum width=2.65cm,minimum height=1.15cm,
+    font=\sffamily\small] (browser) at (1.8,2.1) {
+    \textbf{Navegador}\\
+    Vista en vivo
+  };
+
+  \draw[link] (coordinator.south) -- (dashboard.north);
+  \node[linklabel,anchor=west] at (7.35,3.22) {stream gRPC};
+  \draw[duplex] (browser.east) -- node[linklabel,above] {HTTP / SSE} (dashboard.west);
+
+  \node[font=\sffamily\small,text=muted,align=center,text width=15.8cm] at (9.1,0.65) {
+    Datos nuScenes preparados y copiados localmente a cada worker.\\
+    El grid search distribuye configuraciones completas, no un mismo entrenamiento.
+  };
+\end{tikzpicture}
+\end{document}

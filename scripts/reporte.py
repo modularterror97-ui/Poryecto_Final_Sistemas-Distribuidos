@@ -25,6 +25,8 @@ def fmt_cfg(cfg: dict) -> str:
         return "—"
     if "model" in cfg:
         return f"{cfg.get('model')} | α={cfg.get('alpha')} | norm={cfg.get('normalize')}"
+    if "variant" in cfg:
+        return f"{cfg.get('variant')} | α={cfg.get('alpha')} | norm={cfg.get('normalize')}"
     if "hidden_layers" in cfg:
         return f"capas={cfg.get('hidden_layers')} | lr={cfg.get('lr')} | épocas={cfg.get('epochs')}"
     if "filters" in cfg:
@@ -96,7 +98,6 @@ def main():
 
     rows.sort(key=lambda r: (r["model"], r["created"]))
 
-    # Mejores modelos por categoría
     completed_metrics = [r["metrics"] for r in rows if r["status"] == "COMPLETED" and r["metrics"]]
     lineals = [m for m in completed_metrics if m.get("model_type") == "linear_regression"]
     mlps = [m for m in completed_metrics if m.get("model_type") == "mlp"]
@@ -106,7 +107,6 @@ def main():
     best_mlp = min(mlps, key=lambda m: m.get("test_rmse", 1e9)) if mlps else None
     best_cnn = max(cnns, key=lambda m: m.get("test_accuracy", 0.0)) if cnns else None
 
-    # Benchmarks (T_base y T_distribuido)
     base_file = ARTIFACTS_DIR / "baseline" / "baseline_summary.json"
     t_base = json.loads(base_file.read_text(encoding="utf-8"))["t_base_sec"] if base_file.exists() else None
     bench_rows = []
@@ -124,6 +124,7 @@ def main():
                 "pct": pct,
             })
 
+    bench_rows.sort(key=lambda b: b["label"])
     now_str = datetime.datetime.now().strftime("%d/%m/%Y %H:%M:%S")
 
     # ---------------- 1. MARKDOWN ----------------
@@ -136,11 +137,11 @@ def main():
         "## 1. Mejores Modelos (Grid Search)",
     ]
     if best_lin:
-        md_lines.append(f"- **Mejor Regresión Lineal (`{best_lin['job_id']}`):** {best_lin.get('variant')} α={best_lin.get('alpha')} | `test_RMSE={best_lin.get('test_rmse'):.2f}`, `test_R²={best_lin.get('test_r2'):.3f}`, `val_RMSE={best_lin.get('val_rmse'):.2f}`")
+        md_lines.append(f"- **Mejor Regresión Lineal (`{best_lin['job_id']}`):** {fmt_cfg(best_lin)} | `test_RMSE={best_lin.get('test_rmse'):.2f}`, `test_R²={best_lin.get('test_r2'):.3f}`, `val_RMSE={best_lin.get('val_rmse'):.2f}`")
     if best_mlp:
-        md_lines.append(f"- **Mejor MLP (`{best_mlp['job_id']}`):** capas={best_mlp.get('hidden_layers')} lr={best_mlp.get('lr')} épocas={best_mlp.get('epochs')} | `test_RMSE={best_mlp.get('test_rmse'):.2f}`, `test_R²={best_mlp.get('test_r2'):.3f}`, `val_RMSE={best_mlp.get('val_rmse'):.2f}`")
+        md_lines.append(f"- **Mejor MLP (`{best_mlp['job_id']}`):** {fmt_cfg(best_mlp)} | `test_RMSE={best_mlp.get('test_rmse'):.2f}`, `test_R²={best_mlp.get('test_r2'):.3f}`, `val_RMSE={best_mlp.get('val_rmse'):.2f}`")
     if best_cnn:
-        md_lines.append(f"- **Mejor CNN (`{best_cnn['job_id']}`):** filtros={best_cnn.get('filters')} {best_cnn.get('image_size')}px lr={best_cnn.get('lr')} | `test_Acc={best_cnn.get('test_accuracy')*100:.1f}%`, `val_Acc={best_cnn.get('val_accuracy')*100:.1f}%`")
+        md_lines.append(f"- **Mejor CNN (`{best_cnn['job_id']}`):** {fmt_cfg(best_cnn)} | `test_Acc={best_cnn.get('test_accuracy')*100:.1f}%`, `val_Acc={best_cnn.get('val_accuracy')*100:.1f}%`")
 
     md_lines.extend(["", "## 2. Tiempos y Reducción (%)"])
     if t_base:
@@ -226,12 +227,19 @@ def main():
   table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.85rem; }}
   th, td {{ border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; vertical-align: top; }}
   th {{ background: #f1f5f9; }}
+  thead {{ display: table-header-group; }}
+  .plot-card, .best-box, tr {{ break-inside: avoid; page-break-inside: avoid; }}
   .mono {{ font-family: ui-monospace, monospace; font-size: 0.8rem; }}
   .st {{ padding: 2px 7px; border-radius: 4px; font-weight: 600; font-size: 0.75rem; }}
   .st-COMPLETED {{ background: #dcfce7; color: #166534; }}
   .st-FAILED {{ background: #fee2e2; color: #991b1b; }}
   .re {{ background: #f3e8ff; color: #6b21a8; padding: 2px 6px; border-radius: 4px; font-size: 0.72rem; font-weight: 600; }}
-  @media print {{ .no-print {{ display: none; }} body {{ margin: 10px; }} }}
+  @media print {{
+    .no-print {{ display: none; }}
+    body {{ margin: 10px; }}
+    .plots {{ display: block; }}
+    .plot-card {{ margin-bottom: 18px; }}
+  }}
 </style>
 </head>
 <body>
