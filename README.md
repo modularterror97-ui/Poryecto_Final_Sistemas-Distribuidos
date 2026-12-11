@@ -2,7 +2,10 @@
 
 Proyecto final de Sistemas Distribuidos, grupo 31. Universidad Autónoma de Querétaro, Facultad de Informática. Maestro: Héctor Adrián Martínez Vázquez.
 
-Integrantes: Laura, Jesús Michel Ontiveros Ángeles, Alfonso y Víctor.
+Integrantes: Jesús Michel Ontiveros Ángeles - 333409,
+Laura Ameyalli Rodríguez Balderas – 304680,
+Victor Arturo López Uribe – 305593,
+Alfonso Serrano Martínez - 333416.
 
 Sistema que recibe peticiones de entrenamiento de tres modelos (regresión lineal, MLP y CNN) sobre nuScenes mini, las pone en una cola y las ejecuta en paralelo en varios nodos. Los componentes corren en Docker y se comunican por gRPC.
 
